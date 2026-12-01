@@ -466,9 +466,13 @@ function getPathMappings(env) {
 	return DEFAULT_PATH_MAPPINGS;
 }
 
-function serveHomepage() {
-	// 直接返回内联的HTML内容，不再需要尝试从外部加载
-	return new Response(HOMEPAGE_HTML, {
+function serveHomepage(host) {
+	// 直接返回内联的HTML内容，不再需要尝试从外部加载。
+	// 示例地址里的占位域名换成本次请求的实际域名，否则部署后首页展示的是别人的地址。
+	const html = host
+		? HOMEPAGE_HTML.replaceAll('doh-proxy.example.com', host).replaceAll('your-worker-domain.com', host)
+		: HOMEPAGE_HTML;
+	return new Response(html, {
 		status: 200,
 		headers: { 'Content-Type': 'text/html; charset=utf-8' },
 	});
@@ -481,7 +485,7 @@ async function handleRequest(request, env) {
 
 	// If the path is explicitly '/index.html' or '/', serve the homepage
 	if (path === '/index.html' || path === '/') {
-		return serveHomepage();
+		return serveHomepage(url.host);
 	}
 
 	// Get the path mappings from env or defaults
@@ -511,20 +515,36 @@ async function handleRequest(request, env) {
 		// Construct the new URL with the preserved query string
 		const newUrl = `https://${targetDomain}${targetPath}${queryString}`;
 
-		// Clone the original request
+		// Copy the original headers, but drop `host`: forwarding the proxy own host
+		// would make the upstream DoH provider see a host it does not serve.
+		const headers = new Headers(request.headers);
+		headers.delete('host');
+
+		// GET/HEAD must not carry a body; other methods forward the original stream.
+		const hasBody = request.method !== 'GET' && request.method !== 'HEAD';
+
 		const newRequest = new Request(newUrl, {
 			method: request.method,
-			headers: request.headers,
-			body: request.body,
+			headers,
+			body: hasBody ? request.body : undefined,
 			redirect: 'follow',
 		});
 
-		// Forward the request to the target domain
-		return fetch(newRequest);
+		// Forward the request to the target domain, turning an upstream network
+		// failure into a 502 instead of an opaque runtime error.
+		try {
+			return await fetch(newRequest);
+		} catch (error) {
+			console.error(`Upstream DoH request to ${targetDomain} failed:`, error);
+			return new Response(`Upstream DoH request to ${targetDomain} failed`, {
+				status: 502,
+				headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+			});
+		}
 	}
 
 	// If no mapping is found, serve the homepage instead of 404
-	return serveHomepage();
+	return serveHomepage(url.host);
 }
 
 // Export the worker

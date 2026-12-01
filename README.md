@@ -97,6 +97,71 @@ Worker 可以使用默认配置直接部署使用。
 
 部署完成后，Cloudflare Pages 会自动检测 `_worker.js` 文件并将其用作 Worker 函数。
 
+### 方法三：使用 wrangler 命令行（推荐，可重复部署）
+
+仓库里带了两个脚本，装好依赖后一条命令即可完成校验、建子域、部署、打印地址：
+
+```bash
+pnpm install --registry=https://registry.npmmirror.com
+
+CLOUDFLARE_API_TOKEN=<你的 token> \
+CLOUDFLARE_ACCOUNT_ID=<你的 account id> \
+node scripts/deploy.mjs
+```
+
+脚本会依次做四件事：
+
+1. 调 `/accounts/{id}/tokens/verify` 校验 token（能识别「尚未生效」「已过期」「非 active」三种异常）
+2. 调 `/accounts/{id}` 确认账户可读
+3. 检查 `workers.dev` 子域，缺失时自动创建（没有子域时 wrangler 无法发布到 `*.workers.dev`）
+4. 调 wrangler 部署，并从输出里解析出最终的 `https://<worker>.<子域>.workers.dev` 地址
+
+可选环境变量：
+
+| 变量 | 说明 |
+| --- | --- |
+| `WORKER_NAME` | Worker 名称，默认 `cloudflare-doh` |
+| `WORKERS_SUBDOMAIN` | 自动创建子域时使用的名字，默认 `<worker-name>-<account 前 6 位>` |
+| `WAIT_FOR_TOKEN=1` | token 有 `not_before` 限制时，自动等到生效时刻再部署 |
+| `DOMAIN_MAPPINGS` | 自定义路径映射，JSON 字符串，等价于控制台里的同名变量 |
+
+部署完想确认线上真的能用，再跑一次真实请求验证（会真的去解析 `example.com`）：
+
+```bash
+node scripts/verify-live.mjs
+```
+
+若本机访问 `dns.google` 需要代理，两个脚本都可以叠加环境变量：
+
+```bash
+HTTPS_PROXY=http://127.0.0.1:7890 NODE_USE_ENV_PROXY=1 node scripts/verify-live.mjs
+```
+
+### 方法四：本地起一个服务（不部署也能用）
+
+`scripts/serve-local.mjs` 直接复用同一份 `_worker.js`，在本机监听一个端口，
+路径语义与部署后完全一致，适合调试或临时自用：
+
+```bash
+PORT=8787 node scripts/serve-local.mjs
+# 然后访问 http://127.0.0.1:8787/google/query-dns?name=example.com&type=A
+```
+
+## 运行测试
+
+```bash
+pnpm test
+```
+
+测试基于 `@cloudflare/vitest-pool-workers`，跑在真实的 workerd 里，覆盖：
+
+- 转发上游前剥离 `host` 头（否则上游会看到代理自身的域名）
+- 保留 `accept` 等客户端头
+- `POST` 的二进制 DNS 报文完整转发，`GET`/`HEAD` 不携带 body
+- 最长前缀匹配（`/google-rfc` 不会被 `/google` 截获）
+- 首页示例地址使用本次请求的真实域名，不留占位域名
+- 上游不可达时返回 `502` 而不是不透明的 `500`
+
 ## 使用示例
 
 假设您已将此 Worker 部署到 `doh-proxy.workers.dev`，您可以通过以下方式使用：

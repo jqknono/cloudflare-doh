@@ -24,6 +24,26 @@ const DEFAULT_PATH_MAPPINGS = {
 			'/query-dns': '/dns-query',
 		},
 	},
+	// 国内直连可达的上游。只提供显式路径，不按客户端位置自动分流，
+	// 由调用方自己选择走哪条路径（见 docs/architectures/google-doh-routing.md）。
+	'/ali': {
+		targetDomain: 'dns.alidns.com',
+		pathMapping: {
+			'/query-dns': '/resolve',
+		},
+	},
+	'/ali-rfc': {
+		targetDomain: 'dns.alidns.com',
+		pathMapping: {
+			'/query-dns': '/dns-query',
+		},
+	},
+	'/dnspod': {
+		targetDomain: 'doh.pub',
+		pathMapping: {
+			'/query-dns': '/dns-query',
+		},
+	},
 	// Add more path mappings as needed
 };
 

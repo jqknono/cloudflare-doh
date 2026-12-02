@@ -22,6 +22,9 @@ Worker 内置了以下默认映射规则：
 - `/google/query-dns` → `dns.google/resolve`（Google JSON API，适用于 `name/type` 查询参数）
 - `/google-rfc/query-dns` → `dns.google/dns-query`（Google RFC 8484 DoH，适用于标准 DoH 客户端）
 - `/cloudflare/query-dns` → `one.one.one.one/dns-query`（Cloudflare 的 DoH 服务）
+- `/ali/query-dns` → `dns.alidns.com/resolve`（阿里 DoH JSON API，国内直连可达）
+- `/ali-rfc/query-dns` → `dns.alidns.com/dns-query`（阿里 RFC 8484 DoH，二进制报文）
+- `/dnspod/query-dns` → `doh.pub/dns-query`（腾讯 DNSPod，同一路径同时接受 JSON 与 RFC 8484）
 
 ## 配置说明
 

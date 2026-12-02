@@ -22,9 +22,11 @@ Worker 内置了以下默认映射规则：
 - `/google/query-dns` → `dns.google/resolve`（Google JSON API，适用于 `name/type` 查询参数）
 - `/google-rfc/query-dns` → `dns.google/dns-query`（Google RFC 8484 DoH，适用于标准 DoH 客户端）
 - `/cloudflare/query-dns` → `one.one.one.one/dns-query`（Cloudflare 的 DoH 服务）
-- `/ali/query-dns` → `dns.alidns.com/resolve`（阿里 DoH JSON API，国内直连可达）
+- `/ali/query-dns` → `dns.alidns.com/resolve`（阿里 DoH JSON API）
 - `/ali-rfc/query-dns` → `dns.alidns.com/dns-query`（阿里 RFC 8484 DoH，二进制报文）
 - `/dnspod/query-dns` → `doh.pub/dns-query`（腾讯 DNSPod，同一路径同时接受 JSON 与 RFC 8484）
+
+客户端始终连接 Worker，路径决定 Worker 使用哪个上游。公共默认路由会移除站点 Cookie、Authorization 和 Cloudflare Access 凭据。自定义路由可向受信任的上游传递认证头。
 
 ## 配置说明
 
@@ -102,21 +104,19 @@ Worker 可以使用默认配置直接部署使用。
 
 ### 方法三：使用 wrangler 命令行（推荐，可重复部署）
 
-仓库里带了两个脚本，装好依赖后一条命令即可完成校验、建子域、部署、打印地址：
+使用 Node.js 22.12+ 或 24 LTS，按仓库锁文件安装依赖。以下示例使用 Bash，先导出账户 ID 和 API token，再运行部署脚本。
 
 ```bash
-pnpm install --registry=https://registry.npmmirror.com
-
-CLOUDFLARE_API_TOKEN=<你的 token> \
-CLOUDFLARE_ACCOUNT_ID=<你的 account id> \
+npm ci
+# 先在环境中设置 CLOUDFLARE_API_TOKEN 和 CLOUDFLARE_ACCOUNT_ID
 node scripts/deploy.mjs
 ```
 
 脚本会依次做四件事：
 
-1. 调 `/accounts/{id}/tokens/verify` 校验 token（能识别「尚未生效」「已过期」「非 active」三种异常）
+1. 校验用户或账户 API token 的状态及生效时间
 2. 调 `/accounts/{id}` 确认账户可读
-3. 检查 `workers.dev` 子域，缺失时自动创建（没有子域时 wrangler 无法发布到 `*.workers.dev`）
+3. 检查 `workers.dev` 子域。Cloudflare 明确返回缺失（错误码 10007）时注册账户子域，其他查询错误会终止部署
 4. 调 wrangler 部署，并从输出里解析出最终的 `https://<worker>.<子域>.workers.dev` 地址
 
 可选环境变量：
@@ -126,15 +126,15 @@ node scripts/deploy.mjs
 | `WORKER_NAME` | Worker 名称，默认 `cloudflare-doh` |
 | `WORKERS_SUBDOMAIN` | 自动创建子域时使用的名字，默认 `<worker-name>-<account 前 6 位>` |
 | `WAIT_FOR_TOKEN=1` | token 有 `not_before` 限制时，自动等到生效时刻再部署 |
-| `DOMAIN_MAPPINGS` | 自定义路径映射，JSON 字符串，等价于控制台里的同名变量 |
+| `DOMAIN_MAPPINGS` | JSON 对象，作为同名 Worker binding 发布，整体替换默认映射。省略时保留控制台已有变量 |
 
-部署完想确认线上真的能用，再跑一次真实请求验证（会真的去解析 `example.com`）：
+部署后，把脚本打印的站点根地址传给验收命令。它会通过该站查询 `example.com`，检查六条默认路由、二进制 POST 和首页。仅配置了部分路由的自定义部署应按自己的路由清单验收。
 
 ```bash
-node scripts/verify-live.mjs
+node scripts/verify-live.mjs https://your-worker.your-subdomain.workers.dev
 ```
 
-若本机访问 `dns.google` 需要代理，两个脚本都可以叠加环境变量：
+部署前可省略地址，在本机运行 Worker 并查询真实上游。`NODE_USE_ENV_PROXY` 需要支持该选项的 Node 版本（如 24.5+）。
 
 ```bash
 HTTPS_PROXY=http://127.0.0.1:7890 NODE_USE_ENV_PROXY=1 node scripts/verify-live.mjs
@@ -153,12 +153,13 @@ PORT=8787 node scripts/serve-local.mjs
 ## 运行测试
 
 ```bash
-pnpm test
+npm test -- --run
+npm run test:scripts
 ```
 
-测试基于 `@cloudflare/vitest-pool-workers`，跑在真实的 workerd 里，覆盖：
+Worker 测试通过 `@cloudflare/vitest-plugin` 在 workerd 中运行。脚本回归测试使用本地 HTTP 服务和模拟 Cloudflare API。
 
-- 转发上游前剥离 `host` 头（否则上游会看到代理自身的域名）
+- 转发前移除入站 `host`，由传输层根据目标 URL 生成
 - 保留 `accept` 等客户端头
 - `POST` 的二进制 DNS 报文完整转发，`GET`/`HEAD` 不携带 body
 - 最长前缀匹配（`/google-rfc` 不会被 `/google` 截获）

@@ -1,108 +1,71 @@
 #!/usr/bin/env node
-/**
- * 用真实上游验证 Worker 的转发逻辑（不需要部署）。
- *
- * 直接 import ./_worker.js，用真实 Request 调用它的 fetch，
- * 断言三种默认映射（Google JSON / Google RFC 8484 / Cloudflare DoH）都返回有效应答。
- *
- * 用法:
- *   node scripts/verify-live.mjs
- *   HTTPS_PROXY=http://127.0.0.1:7890 NODE_USE_ENV_PROXY=1 node scripts/verify-live.mjs
- *
- * 注意: 需要 Node 18+ (依赖全局 Request/Response/fetch)。
- */
-
+// With a URL, verify the deployed HTTP endpoint. Without one, exercise the local Worker with real upstreams.
+import { isIPv4 } from 'node:net';
+import dnsPacket from 'dns-packet';
 import worker from '../_worker.js';
 
-const HOST = 'doh-proxy.example.com';
-const results = [];
-
-function record(name, ok, detail) {
-	results.push({ name, ok, detail });
-	console.log((ok ? '  \u2713 ' : '  \u2717 ') + name + (detail ? '  \u2014 ' + detail : ''));
+const endpoint = process.argv[2];
+const base = new URL(endpoint ?? 'https://local-check.example');
+if (!['https:', 'http:'].includes(base.protocol) || base.pathname !== '/' || base.search || base.hash || base.username || base.password) {
+	throw new Error('请传入 Worker 的 HTTP(S) 根地址');
 }
+const name = 'example.com';
+const query = dnsPacket.encode({ type: 'query', id: 0, flags: dnsPacket.RECURSION_DESIRED, questions: [{ name, type: 'A' }] });
+let failures = 0;
+let total = 0;
 
-// 构造一个 1 字节最小合法 DNS 查询报文的 base64url（RFC 8484 GET 用）
-function dnsQueryBase64Url(name) {
-	const labels = name.split('.');
-	const parts = [];
-	// header: id=0, flags=0x0100(RD), qdcount=1, ancount=0, nscount=0, arcount=0
-	parts.push(0x00, 0x00, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00);
-	for (const label of labels) {
-		parts.push(label.length, ...Buffer.from(label, 'ascii'));
-	}
-	parts.push(0x00, 0x00, 0x01, 0x00, 0x01); // QTYPE=A, QCLASS=IN
-	return Buffer.from(parts).toString('base64url');
-}
-
-async function check(name, path, validate) {
+async function check(label, path, accept, validate, body) {
+	total++;
 	try {
-		const res = await worker.fetch(
-			new Request('https://' + HOST + path, {
-				headers: { accept: 'application/dns-json, application/dns-message, application/json' },
-			}),
-			{}
-		);
-		const body = await validate(res);
-		record(name, true, 'HTTP ' + res.status + (body ? ' \u00b7 ' + body : ''));
+		const headers = new Headers({ accept });
+		if (body) headers.set('content-type', 'application/dns-message');
+		const request = new Request(new URL(path, base), {
+			method: body ? 'POST' : 'GET', headers, body, redirect: 'manual', signal: AbortSignal.timeout(15000),
+		});
+		const response = endpoint ? await fetch(request) : await worker.fetch(request, {});
+		if (response.status !== 200) throw new Error('HTTP ' + response.status);
+		const type = response.headers.get('content-type')?.split(';')[0].trim().toLowerCase();
+		if (!accept.split(', ').includes(type)) throw new Error('响应类型异常: ' + type);
+		await validate(response);
+		console.log('  ✓ ' + label);
 	} catch (error) {
-		record(name, false, String(error && error.message ? error.message : error));
+		failures++;
+		console.error('  ✗ ' + label + ' — ' + error.message);
 	}
 }
 
-console.log('\n\u2192 用真实上游验证转发逻辑 ...\n');
-
-await check(
-	'Google JSON (/google)',
-	'/google/query-dns?name=example.com&type=A',
-	async (res) => {
-		const json = await res.json();
-		if (!Array.isArray(json.Answer) || json.Answer.length === 0) {
-			throw new Error('响应里没有 Answer 记录: ' + JSON.stringify(json).slice(0, 200));
-		}
-		return json.Answer[0].data;
-	}
-);
-
-await check(
-	'Google RFC 8484 (/google-rfc)',
-	'/google-rfc/query-dns?dns=' + dnsQueryBase64Url('example.com'),
-	async (res) => {
-		const buf = Buffer.from(await res.arrayBuffer());
-		if (buf.length < 12) throw new Error('应答过短，不是 DNS 报文: ' + buf.length + ' 字节');
-		const ancount = buf.readUInt16BE(6);
-		if (ancount === 0) throw new Error('应答里 ancount=0，没有解析结果');
-		return 'wire ' + buf.length + ' 字节, ancount=' + ancount;
-	}
-);
-
-await check(
-	'Cloudflare DoH (/cloudflare)',
-	'/cloudflare/query-dns?dns=' + dnsQueryBase64Url('example.com'),
-	async (res) => {
-		const buf = Buffer.from(await res.arrayBuffer());
-		if (buf.length < 12) throw new Error('应答过短，不是 DNS 报文: ' + buf.length + ' 字节');
-		const ancount = buf.readUInt16BE(6);
-		if (ancount === 0) throw new Error('应答里 ancount=0，没有解析结果');
-		return 'wire ' + buf.length + ' 字节, ancount=' + ancount;
-	}
-);
-
-await check(
-	'未知路径返回首页',
-	'/not-a-mapping',
-	async (res) => {
-		const text = await res.text();
-		if (!/text\/html/.test(res.headers.get('content-type') || '')) throw new Error('不是 HTML');
-		if (!text.includes(HOST)) throw new Error('首页未替换为真实域名');
-		return 'HTML 首页, 域名已替换';
-	}
-);
-
-const failed = results.filter((r) => !r.ok);
-console.log('');
-if (failed.length) {
-	console.log('\u2717 ' + failed.length + '/' + results.length + ' 项验证失败');
-	process.exit(1);
+function isQueryName(value) {
+	return typeof value === 'string' && value.toLowerCase().replace(/\.$/, '') === name;
 }
-console.log('\u2713 全部 ' + results.length + ' 项验证通过\n');
+
+async function validateJson(response) {
+	const json = await response.json();
+	if (json.Status !== 0 || !json.Answer?.some((rr) => rr.type === 1 && isQueryName(rr.name) && isIPv4(rr.data))) {
+		throw new Error('缺少 ' + name + ' 的有效 IPv4 应答');
+	}
+}
+
+async function validateWire(response) {
+	const packet = dnsPacket.decode(Buffer.from(await response.arrayBuffer()));
+	const [question] = packet.questions;
+	if (packet.type !== 'response' || packet.opcode !== 'QUERY' || packet.rcode !== 'NOERROR' || packet.flag_tc ||
+		packet.id !== 0 || packet.questions.length !== 1 || question.type !== 'A' || question.class !== 'IN' ||
+		!isQueryName(question.name) || !packet.answers.some((rr) => rr.type === 'A' && rr.class === 'IN' && isQueryName(rr.name) && isIPv4(rr.data))) {
+		throw new Error('DNS 报文未成功回答 ' + name + ' 的 A 查询');
+	}
+}
+
+console.log(endpoint ? '验证 HTTP 入口 ' + base.origin : '验证本地 Worker 到真实 DNS 上游的转发');
+for (const prefix of ['google', 'ali', 'dnspod']) {
+	await check(prefix + ' JSON', '/' + prefix + '/query-dns?name=' + name + '&type=A', 'application/dns-json, application/json', validateJson);
+}
+for (const prefix of ['google-rfc', 'cloudflare', 'ali-rfc', 'dnspod']) {
+	await check(prefix + ' RFC 8484 GET', '/' + prefix + '/query-dns?dns=' + query.toString('base64url'), 'application/dns-message', validateWire);
+}
+await check('Google RFC 8484 POST', '/google-rfc/query-dns', 'application/dns-message', validateWire, query);
+await check('未知路径返回当前站点首页', '/not-a-mapping', 'text/html', async (response) => {
+	const html = await response.text();
+	if (!html.includes(base.origin + '/google-rfc/query-dns')) throw new Error('首页缺少当前站点的 DoH 地址');
+});
+console.log(`通过 ${total - failures}/${total} 项验证`);
+if (failures) process.exitCode = 1;

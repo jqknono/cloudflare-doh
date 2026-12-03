@@ -24,6 +24,26 @@ const DEFAULT_PATH_MAPPINGS = {
 			'/query-dns': '/dns-query',
 		},
 	},
+	// 为阿里与 DNSPod 提供显式路径，客户端自行选择上游，
+	// 由调用方自己选择走哪条路径（见 docs/architectures/google-doh-routing.md）。
+	'/ali': {
+		targetDomain: 'dns.alidns.com',
+		pathMapping: {
+			'/query-dns': '/resolve',
+		},
+	},
+	'/ali-rfc': {
+		targetDomain: 'dns.alidns.com',
+		pathMapping: {
+			'/query-dns': '/dns-query',
+		},
+	},
+	'/dnspod': {
+		targetDomain: 'doh.pub',
+		pathMapping: {
+			'/query-dns': '/dns-query',
+		},
+	},
 	// Add more path mappings as needed
 };
 
@@ -466,9 +486,10 @@ function getPathMappings(env) {
 	return DEFAULT_PATH_MAPPINGS;
 }
 
-function serveHomepage() {
-	// 直接返回内联的HTML内容，不再需要尝试从外部加载
-	return new Response(HOMEPAGE_HTML, {
+function serveHomepage(origin) {
+	const escapedOrigin = origin.replaceAll('&', '&amp;').replaceAll('"', '&quot;').replaceAll("'", '&#39;');
+	const html = HOMEPAGE_HTML.replace(/https:\/\/(?:doh-proxy\.example\.com|your-worker-domain\.com)/g, () => escapedOrigin);
+	return new Response(html, {
 		status: 200,
 		headers: { 'Content-Type': 'text/html; charset=utf-8' },
 	});
@@ -477,11 +498,10 @@ function serveHomepage() {
 async function handleRequest(request, env) {
 	const url = new URL(request.url);
 	const path = url.pathname;
-	const queryString = url.search; // Preserves the query string with the '?'
 
 	// If the path is explicitly '/index.html' or '/', serve the homepage
 	if (path === '/index.html' || path === '/') {
-		return serveHomepage();
+		return serveHomepage(url.origin);
 	}
 
 	// Get the path mappings from env or defaults
@@ -490,7 +510,7 @@ async function handleRequest(request, env) {
 	// Use the longest matching prefix to avoid "/google" capturing "/google-rfc".
 	const pathPrefix = Object.keys(pathMappings)
 		.sort((left, right) => right.length - left.length)
-		.find((prefix) => path.startsWith(prefix));
+		.find((prefix) => path === prefix || path.startsWith(prefix.endsWith('/') ? prefix : prefix + '/'));
 
 	if (pathPrefix) {
 		const mapping = pathMappings[pathPrefix];
@@ -508,23 +528,49 @@ async function handleRequest(request, env) {
 			}
 		}
 
-		// Construct the new URL with the preserved query string
-		const newUrl = `https://${targetDomain}${targetPath}${queryString}`;
+		// Assign the path separately so it stays within the configured upstream.
+		const newUrl = new URL(`https://${targetDomain}`);
+		newUrl.pathname = targetPath;
+		newUrl.search = url.search;
 
-		// Clone the original request
+		// Let the outbound transport select Host for the target URL.
+		const headers = new Headers(request.headers);
+		headers.delete('host');
+		headers.delete('proxy-authorization');
+		if (pathMappings === DEFAULT_PATH_MAPPINGS) {
+			// Public resolvers do not use credentials for the proxy's own site.
+			for (const name of ['authorization', 'cookie', 'cf-access-jwt-assertion', 'cf-access-client-id', 'cf-access-client-secret']) {
+				headers.delete(name);
+			}
+		}
+
+		// GET/HEAD must not carry a body; other methods forward the original stream.
+		const hasBody = request.method !== 'GET' && request.method !== 'HEAD';
+
 		const newRequest = new Request(newUrl, {
 			method: request.method,
-			headers: request.headers,
-			body: request.body,
+			headers,
+			body: hasBody ? request.body : undefined,
+			duplex: 'half',
+			signal: request.signal,
 			redirect: 'follow',
 		});
 
-		// Forward the request to the target domain
-		return fetch(newRequest);
+		// Forward the request to the target domain, turning an upstream network
+		// failure into a 502 instead of an opaque runtime error.
+		try {
+			return await fetch(newRequest);
+		} catch (error) {
+			console.error(`Upstream DoH request to ${targetDomain} failed:`, error);
+			return new Response(`Upstream DoH request to ${targetDomain} failed`, {
+				status: 502,
+				headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+			});
+		}
 	}
 
 	// If no mapping is found, serve the homepage instead of 404
-	return serveHomepage();
+	return serveHomepage(url.origin);
 }
 
 // Export the worker
